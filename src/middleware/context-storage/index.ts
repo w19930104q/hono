@@ -6,6 +6,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Context } from '../../context'
 import type { Env, MiddlewareHandler } from '../../types'
+import { beginRequestContext, runWithFreshRenderContext } from '../../jsx/context'
 
 const asyncLocalStorage = new AsyncLocalStorage<Context>()
 
@@ -42,7 +43,8 @@ const asyncLocalStorage = new AsyncLocalStorage<Context>()
  */
 export const contextStorage = (): MiddlewareHandler => {
   return async function contextStorage(c, next) {
-    await asyncLocalStorage.run(c, next)
+    beginRequestContext()
+    await asyncLocalStorage.run(c, () => runWithFreshRenderContext(() => next()))
   }
 }
 

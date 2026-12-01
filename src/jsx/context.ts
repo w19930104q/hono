@@ -31,6 +31,49 @@ let fallbackStore: RenderStore | undefined
 let fallbackRendersInFlight = 0
 let warnedFallbackDefault = false
 
+// Request epoch – incremented by contextStorage middleware so that
+// nested app.fetch() calls receive isolated JSX render contexts.
+let requestEpoch = 0
+const storeEpoch = new WeakMap<RenderStore, number>()
+
+/** Signal a new request boundary so nested renders stay isolated. */
+export const beginRequestContext = (): void => {
+  requestEpoch++
+}
+
+/**
+ * Create a fresh render context scope that does NOT inherit from any
+ * currently active store. Used at request boundaries (e.g. contextStorage
+ * middleware) to prevent cross-request context leakage.
+ *
+ * Unlike runWithRenderContext, this never reuses an existing store and
+ * always creates a new empty scope — even when called inside another render.
+ */
+export const runWithFreshRenderContext = <T>(callback: () => T): T => {
+  const store = new WeakMap()
+  storeEpoch.set(store, requestEpoch)
+  const storage = loadAsyncLocalStorage()
+  if (storage) {
+    return storage.run(store, callback)
+  }
+  // Fallback path (no AsyncLocalStorage).
+  const previousFallback = fallbackStore
+  fallbackStore = store
+  let result: T
+  try {
+    result = callback()
+  } finally {
+    fallbackStore = previousFallback
+  }
+  if (!warnedFallbackDefault && result instanceof Promise) {
+    fallbackRendersInFlight++
+    result = result.finally(() => {
+      fallbackRendersInFlight--
+    }) as T
+  }
+  return result
+}
+
 const loadAsyncLocalStorage = (): AsyncLocalStorageLike<RenderStore> | undefined => {
   if (alsProbed) {
     return asyncLocalStorage
