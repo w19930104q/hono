@@ -81,7 +81,9 @@ export const bodyLimit = (options: BodyLimitOptions): MiddlewareHandler => {
     // One growing buffer: keeping every chunk lets a body sent in tiny chunks exhaust memory
     let size = 0
     let buffer = new Uint8Array(0)
-    const rawReader = c.req.raw.body.getReader()
+    const raw = c.req.raw
+    const rawBody = raw.body!
+    const rawReader = rawBody.getReader()
     for (;;) {
       const { done, value } = await rawReader.read()
       if (done) {
@@ -100,7 +102,23 @@ export const bodyLimit = (options: BodyLimitOptions): MiddlewareHandler => {
       buffer.set(value, offset)
     }
 
-    c.req.raw = new Request(c.req.raw, { body: buffer.subarray(0, size) })
+    const bodyData = buffer.subarray(0, size)
+
+    // Cache the consumed bytes so that HonoRequest methods (json, text,
+    // parseBody, etc.) read the already-consumed body irrespective of
+    // how the runtime handles `new Request()` after the original body
+    // has been disturbed.
+    c.req.bodyCache.arrayBuffer = Promise.resolve(
+      bodyData.buffer.slice(bodyData.byteOffset, bodyData.byteOffset + bodyData.byteLength)
+    ) as unknown as ArrayBuffer
+
+    // Construct the replacement Request from explicit pieces to avoid the
+    // spec TypeError thrown when the input Request body is already disturbed.
+    c.req.raw = new Request(raw.url, {
+      method: raw.method,
+      headers: raw.headers,
+      body: bodyData,
+    })
 
     return next()
   }
