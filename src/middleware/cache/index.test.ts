@@ -1209,3 +1209,291 @@ describe('Cache Skipping Logic', () => {
     expect(putSpy).not.toHaveBeenCalled()
   })
 })
+
+describe('Identity-Scoped Caching', () => {
+  let putSpy: ReturnType<typeof vi.fn>
+  let matchSpy: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    matchSpy = vi.fn().mockResolvedValue(undefined)
+    putSpy = vi.fn()
+    const mockCache = {
+      match: matchSpy,
+      put: putSpy,
+      keys: vi.fn().mockResolvedValue([]),
+    }
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockResolvedValue(mockCache),
+    })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('Should use separate cache entries for different identities', async () => {
+    const store = new Map<string, Response>()
+    const mockCache = {
+      match: vi.fn((key: string) => Promise.resolve(store.get(key)?.clone() ?? null)),
+      put: vi.fn((key: string, response: Response) => {
+        store.set(key, response.clone())
+        return Promise.resolve()
+      }),
+      keys: vi.fn(() => Promise.resolve(Array.from(store.keys()))),
+    }
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockResolvedValue(mockCache),
+    })
+
+    const app = new Hono()
+    let count = 0
+    app.use(
+      '*',
+      cache({
+        cacheName: 'identity-test',
+        wait: true,
+        identity: (c) => c.req.header('X-User-Id') ?? 'anonymous',
+      })
+    )
+    app.get('/list', (c) => {
+      count++
+      c.header('X-Count', `${count}`)
+      return c.text(`data-for-${c.req.header('X-User-Id') ?? 'anonymous'}`)
+    })
+
+    // First request as user-a
+    await app.request('/list', { headers: { 'X-User-Id': 'user-a' } })
+    // Second request as user-a (should be cached)
+    const a2 = await app.request('/list', { headers: { 'X-User-Id': 'user-a' } })
+    // First request as user-b
+    await app.request('/list', { headers: { 'X-User-Id': 'user-b' } })
+    // Second request as user-b (should be cached)
+    const b2 = await app.request('/list', { headers: { 'X-User-Id': 'user-b' } })
+    // Anonymous request
+    await app.request('/list')
+    const anon2 = await app.request('/list')
+
+    expect(await a2.text()).toBe('data-for-user-a')
+    expect(a2.headers.get('X-Count')).toBe('1')
+    expect(await b2.text()).toBe('data-for-user-b')
+    expect(b2.headers.get('X-Count')).toBe('2')
+    expect(await anon2.text()).toBe('data-for-anonymous')
+    expect(anon2.headers.get('X-Count')).toBe('3')
+    expect(mockCache.put).toHaveBeenCalledTimes(3)
+  })
+
+  it('Should cache authenticated requests when identity is configured', async () => {
+    const store = new Map<string, Response>()
+    const mockCache = {
+      match: vi.fn((key: string) => Promise.resolve(store.get(key)?.clone() ?? null)),
+      put: vi.fn((key: string, response: Response) => {
+        store.set(key, response.clone())
+        return Promise.resolve()
+      }),
+      keys: vi.fn(() => Promise.resolve(Array.from(store.keys()))),
+    }
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockResolvedValue(mockCache),
+    })
+
+    const app = new Hono()
+    let count = 0
+    app.use(
+      '*',
+      cache({
+        cacheName: 'auth-cache-test',
+        wait: true,
+        identity: (c) => c.req.header('Authorization')?.replace('Bearer ', '') ?? 'anonymous',
+      })
+    )
+    app.get('/private', (c) => {
+      count++
+      c.header('X-Count', `${count}`)
+      return c.text(`private-data-${count}`)
+    })
+
+    // Request with Authorization
+    await app.request('/private', { headers: { Authorization: 'Bearer token-alice' } })
+    const res = await app.request('/private', { headers: { Authorization: 'Bearer token-alice' } })
+    expect(await res.text()).toBe('private-data-1')
+    expect(res.headers.get('X-Count')).toBe('1')
+    expect(mockCache.put).toHaveBeenCalledOnce()
+  })
+
+  it('Should bypass cache for Authorization requests when identity is NOT configured (backward compatibility)', async () => {
+    const app = new Hono()
+    app.use('*', cache({ cacheName: 'no-identity-test', wait: true }))
+    app.get('/data', (c) => c.text('fresh'))
+
+    const res = await app.request('/data', {
+      headers: { Authorization: 'Bearer token' },
+    })
+    expect(await res.text()).toBe('fresh')
+    expect(caches.open).not.toHaveBeenCalled()
+    expect(putSpy).not.toHaveBeenCalled()
+  })
+
+  it('Should support async identity function', async () => {
+    const store = new Map<string, Response>()
+    const mockCache = {
+      match: vi.fn((key: string) => Promise.resolve(store.get(key)?.clone() ?? null)),
+      put: vi.fn((key: string, response: Response) => {
+        store.set(key, response.clone())
+        return Promise.resolve()
+      }),
+      keys: vi.fn(() => Promise.resolve(Array.from(store.keys()))),
+    }
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockResolvedValue(mockCache),
+    })
+
+    const app = new Hono()
+    let count = 0
+    app.use(
+      '*',
+      cache({
+        cacheName: 'async-identity-test',
+        wait: true,
+        identity: async (c) => {
+          // Simulate async DB lookup
+          await Promise.resolve()
+          return c.req.header('X-User-Id') ?? 'anonymous'
+        },
+      })
+    )
+    app.get('/data', (c) => {
+      count++
+      return c.text(`data-${count}`)
+    })
+
+    await app.request('/data', { headers: { 'X-User-Id': 'alice' } })
+    const res = await app.request('/data', { headers: { 'X-User-Id': 'alice' } })
+    expect(await res.text()).toBe('data-1')
+    expect(count).toBe(1)
+  })
+
+  it('Should work with identity and keyGenerator together', async () => {
+    const store = new Map<string, Response>()
+    const mockCache = {
+      match: vi.fn((key: string) => Promise.resolve(store.get(key)?.clone() ?? null)),
+      put: vi.fn((key: string, response: Response) => {
+        store.set(key, response.clone())
+        return Promise.resolve()
+      }),
+      keys: vi.fn(() => Promise.resolve(Array.from(store.keys()))),
+    }
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockResolvedValue(mockCache),
+    })
+
+    const app = new Hono()
+    let count = 0
+    app.use(
+      '*',
+      cache({
+        cacheName: 'identity-keygen-test',
+        wait: true,
+        identity: (c) => c.req.header('X-Tenant') ?? 'default',
+        keyGenerator: (c) => `${c.req.path}`,
+      })
+    )
+    app.get('/report', (c) => {
+      count++
+      c.header('X-Count', `${count}`)
+      return c.text(`report-${count}`)
+    })
+
+    // Different tenants get different cache entries
+    await app.request('/report', { headers: { 'X-Tenant': 'acme' } })
+    const acme = await app.request('/report', { headers: { 'X-Tenant': 'acme' } })
+    await app.request('/report', { headers: { 'X-Tenant': 'globex' } })
+    const globex = await app.request('/report', { headers: { 'X-Tenant': 'globex' } })
+
+    expect(await acme.text()).toBe('report-1')
+    expect(acme.headers.get('X-Count')).toBe('1')
+    expect(await globex.text()).toBe('report-2')
+    expect(globex.headers.get('X-Count')).toBe('2')
+    expect(mockCache.put).toHaveBeenCalledTimes(2)
+  })
+
+  it('Should work with identity and vary headers together', async () => {
+    const store = new Map<string, Response>()
+    const mockCache = {
+      match: vi.fn((key: string) => Promise.resolve(store.get(key)?.clone() ?? null)),
+      put: vi.fn((key: string, response: Response) => {
+        store.set(key, response.clone())
+        return Promise.resolve()
+      }),
+      keys: vi.fn(() => Promise.resolve(Array.from(store.keys()))),
+    }
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockResolvedValue(mockCache),
+    })
+
+    const app = new Hono()
+    let count = 0
+    app.use(
+      '*',
+      cache({
+        cacheName: 'identity-vary-test',
+        wait: true,
+        identity: (c) => c.req.header('X-User-Id') ?? 'anonymous',
+        vary: 'Accept-Language',
+      })
+    )
+    app.get('/data', (c) => {
+      count++
+      c.header('X-Count', `${count}`)
+      return c.text(`${c.req.header('X-User-Id') ?? 'anon'}:${c.req.header('Accept-Language') ?? 'none'}`)
+    })
+
+    // user-a with en
+    await app.request('/data', { headers: { 'X-User-Id': 'user-a', 'Accept-Language': 'en' } })
+    const a_en = await app.request('/data', { headers: { 'X-User-Id': 'user-a', 'Accept-Language': 'en' } })
+    // user-a with ja (different vary)
+    await app.request('/data', { headers: { 'X-User-Id': 'user-a', 'Accept-Language': 'ja' } })
+    const a_ja = await app.request('/data', { headers: { 'X-User-Id': 'user-a', 'Accept-Language': 'ja' } })
+    // user-b with en (different identity, same vary)
+    await app.request('/data', { headers: { 'X-User-Id': 'user-b', 'Accept-Language': 'en' } })
+    const b_en = await app.request('/data', { headers: { 'X-User-Id': 'user-b', 'Accept-Language': 'en' } })
+
+    expect(await a_en.text()).toBe('user-a:en')
+    expect(a_en.headers.get('X-Count')).toBe('1')
+    expect(await a_ja.text()).toBe('user-a:ja')
+    expect(a_ja.headers.get('X-Count')).toBe('2')
+    expect(await b_en.text()).toBe('user-b:en')
+    expect(b_en.headers.get('X-Count')).toBe('3')
+    expect(mockCache.put).toHaveBeenCalledTimes(3)
+  })
+
+  it('Should include identity in the cache key URL parameter', async () => {
+    const store = new Map<string, Response>()
+    const mockCache = {
+      match: vi.fn((key: string) => Promise.resolve(store.get(key)?.clone() ?? null)),
+      put: vi.fn((key: string, response: Response) => {
+        store.set(key, response.clone())
+        return Promise.resolve()
+      }),
+      keys: vi.fn(() => Promise.resolve(Array.from(store.keys()))),
+    }
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockResolvedValue(mockCache),
+    })
+
+    const app = new Hono()
+    app.use(
+      '*',
+      cache({
+        cacheName: 'identity-key-param-test',
+        wait: true,
+        identity: (c) => c.req.header('X-User-Id') ?? 'anonymous',
+      })
+    )
+    app.get('/data', (c) => c.text('ok'))
+
+    await app.request('/data', { headers: { 'X-User-Id': 'user-42' } })
+
+    const putKey = mockCache.put.mock.calls[0][0] as string
+    expect(putKey).toContain('__hono_cache_id=user-42')
+  })
+})

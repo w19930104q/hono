@@ -21,6 +21,7 @@ const cacheKeyParameter = '__hono_cache_key'
 const cacheMethodKeyParameter = '__hono_cache_method'
 const queryDigestKeyParameter = '__hono_query_digest'
 const cacheVaryKeyParameter = '__hono_cache_vary'
+const cacheIdentityKeyParameter = '__hono_cache_id'
 
 type CacheKeyRequest =
   | { method: 'GET' }
@@ -52,7 +53,8 @@ const createCacheKey = (
   key: string,
   requestUrl: string,
   request: CacheKeyRequest,
-  varyHeaders: [string, string][]
+  varyHeaders: [string, string][],
+  identity?: string
 ): string => {
   const url = new URL(cacheKeyPath, requestUrl)
   url.searchParams.append(cacheKeyParameter, key)
@@ -66,6 +68,10 @@ const createCacheKey = (
     url.searchParams.append(cacheVaryKeyParameter, JSON.stringify(header))
   }
 
+
+  if (identity !== undefined) {
+    url.searchParams.append(cacheIdentityKeyParameter, identity)
+  }
   return url.href
 }
 
@@ -164,6 +170,7 @@ const createQueryDigest = async (
  * @param {string | string[]} [options.vary] - Adds the configured request headers to the cache key variants and sets the `Vary` header in the response. If the original response header already contains a `Vary` header, the values are merged, removing any duplicates.
  * @param {Function} [options.keyGenerator] - Generates keys for every request in the `cacheName` store. This can be used to cache data based on request parameters or context parameters. QUERY keys additionally include a digest of the request content and its representation metadata.
  * @param {number} [options.maxQueryBodySize=65536] - The maximum QUERY request body size in bytes that can be cached. Larger QUERY requests bypass the cache.
+ * @param {Function} [options.identity] - Extracts the caller identity from the context (e.g. `'anonymous'` or `'user:123'`) and scopes the cache key by it. When set, responses for different identities are stored in separate cache entries, preventing cross-user data leakage. Authenticated requests (those with an `Authorization` header) are also cached when identity is configured, because identity scoping ensures each user sees only their own cached data. When omitted, requests with an `Authorization` header bypass the cache entirely, preserving backward compatibility.
  * @param {number[]} [options.cacheableStatusCodes=[200]] - An array of status codes that can be cached.
  * @param {Function | false} [options.onCacheNotAvailable] - A callback invoked with the reason when `globalThis.caches` is not available or QUERY caching cannot use Web Crypto. By default, the reason is logged to the console. Set to `false` to suppress the log, or provide a custom function.
  * @returns {MiddlewareHandler} The middleware handler function.
@@ -186,6 +193,7 @@ export const cache = (options: {
   cacheControl?: string
   vary?: string | string[]
   keyGenerator?: (c: Context) => Promise<string> | string
+  identity?: (c: Context) => Promise<string> | string
   maxQueryBodySize?: number
   cacheableStatusCodes?: StatusCode[]
   onCacheNotAvailable?: ((reason: string) => void) | false
@@ -265,9 +273,13 @@ export const cache = (options: {
 
   return async function cache(c, next) {
     if (
-      (c.req.method !== 'GET' && c.req.method !== 'QUERY') ||
-      c.req.raw.headers.has('Authorization')
+      c.req.method !== 'GET' && c.req.method !== 'QUERY'
     ) {
+      await next()
+      return
+    }
+
+    if (!options.identity && c.req.raw.headers.has('Authorization')) {
       await next()
       return
     }
@@ -293,7 +305,14 @@ export const cache = (options: {
         varyHeaders.push([directive, value])
       }
     }
-    key = createCacheKey(key, c.req.url, cacheKeyRequest, varyHeaders)
+    let cacheIdentity: string | undefined
+    if (options.identity) {
+      cacheIdentity = await options.identity(c)
+    }
+    if (cacheIdentity !== undefined) {
+      key = `${cacheIdentity}:${key}`
+    }
+    key = createCacheKey(key, c.req.url, cacheKeyRequest, varyHeaders, cacheIdentity)
 
     const cacheName =
       typeof options.cacheName === 'function' ? await options.cacheName(c) : options.cacheName
