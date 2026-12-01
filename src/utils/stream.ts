@@ -8,6 +8,7 @@ export class StreamingApi {
   private encoder: TextEncoder
   private writable: WritableStream
   private abortSubscribers: (() => void | Promise<void>)[] = []
+  private abortController: AbortController
   responseReadable: ReadableStream
   /**
    * Whether the stream has been aborted.
@@ -22,6 +23,7 @@ export class StreamingApi {
     this.writable = writable
     this.writer = writable.getWriter()
     this.encoder = new TextEncoder()
+    this.abortController = new AbortController()
 
     const reader = _readable.getReader()
 
@@ -46,6 +48,9 @@ export class StreamingApi {
   }
 
   async write(input: Uint8Array | string): Promise<StreamingApi> {
+    if (this.aborted) {
+      return this
+    }
     try {
       if (typeof input === 'string') {
         input = this.encoder.encode(input)
@@ -63,7 +68,13 @@ export class StreamingApi {
   }
 
   sleep(ms: number): Promise<unknown> {
-    return new Promise((res) => setTimeout(res, ms))
+    return new Promise((res) => {
+      const timer = setTimeout(res, ms)
+      this.abortController.signal.addEventListener('abort', () => {
+        clearTimeout(timer)
+        res(undefined)
+      }, { once: true })
+    })
   }
 
   async close() {
@@ -95,6 +106,8 @@ export class StreamingApi {
   abort() {
     if (!this.aborted) {
       this.aborted = true
+      this.abortController.abort()
+      this.writer.releaseLock()
       this.abortSubscribers.forEach((subscriber) => {
         try {
           void Promise.resolve(subscriber()).catch(() => {})
